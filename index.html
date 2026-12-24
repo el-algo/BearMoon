@@ -7,7 +7,7 @@
 <meta name="description" content="A drawing game for two. Trace your lines, your friend traces theirs.">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Gabarito:wght@500;800&display=swap" rel="stylesheet">
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js" integrity="sha384-x0YgkOr/3UOZP2CRDxGW9e0Q+2Qjyr3uJrm4xU32Y7ZCNAo7Cc7bjhrZMi/dwczu" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.18.1/dist/mqtt.min.js" integrity="sha384-gf4djWDygxMaQPbjYqXMQ5debULwSwvKASjpxbwePfeJXOWp/h4naSWT4LEX5FwM" crossorigin="anonymous"></script>
 <style>
 /* Two-ink print: each player is one ink; where they cross, they overprint. */
 :root { --blue:#1f45d8; --pink:#e62e58; --over:#241a5e; --table:#d5def0; --sheet:#fff; --yellow:#ffd84a; }
@@ -133,7 +133,7 @@ const DRAWINGS = [
 
 // ---------- State. The host's copy is the truth; it is sent whole whenever a friend joins. ----------
 let S = { round: 0, d: null, done: {} };   // done[i] = { pts, score }
-let conn = null, live = [null, null];      // live[p] = points of the line player p is drawing now
+let live = [null, null];      // live[p] = points of the line player p is drawing now
 let note = '';
 const $ = id => document.getElementById(id);
 const store = sessionStorage;
@@ -145,7 +145,7 @@ const drawing = () => DRAWINGS[S.d];
 const owner = i => (i + S.round) % 2;      // sides swap every round
 const nextFor = p => drawing().strokes.findIndex((_, i) => owner(i) === p && !S.done[i]);
 const finished = () => S.d !== null && drawing().strokes.every((_, i) => S.done[i]);
-const send = m => conn && conn.open && conn.send(m);
+const count = () => Object.keys(S.done).length;
 
 // ---------- Rendering ----------
 function el(tag, attrs, parent) {
@@ -241,7 +241,7 @@ canvas.addEventListener('pointermove', e => {
   const batch = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
   live[me].push(...(batch.length ? batch : [e]).map(point));
   drawLive(me);
-  if (performance.now() - lastSend > 40) flush();
+  if (performance.now() - lastSend > 60) flush();
 });
 canvas.addEventListener('pointercancel', e => e.pointerId === pointer && cancelLine());
 canvas.addEventListener('pointerup', e => {
@@ -276,59 +276,77 @@ DRAWINGS.forEach((dr, d) => {
 });
 
 // ---------- Connection ----------
+// Both players talk through a public relay over a normal secure WebSocket, so it works across
+// devices and networks. The random room id in the link is what keeps a room private.
+const RELAY = 'wss://broker.emqx.io:8084/mqtt';
+const inbox = p => `two-pens/${room}/${p}`;                          // one channel per player
+const token = store.token ||= Math.random().toString(36).slice(2);   // lets a refreshed guest keep their seat
+let client, friend = null, here = false, heard = 0, full = false;    // here = friend is with us right now
+const started = Date.now();
+
+function post(m, to = friend) { if (client && client.connected) client.publish(inbox(1 - me), JSON.stringify({ ...m, from: token, to })); }
+function send(m) { if (here) post(m); }
+// Sent every 2 seconds: "I'm here, and this is how much of the game I have."
+function hello() { if (!full) post({ t: 'hi', here, round: S.round, d: S.d, n: count() }); }
+
 function onMessage(m) {
   const them = 1 - me;
-  if (m.t === 'pts') { (live[them] ||= []).push(...m.pts); drawLive(them); }
+  if (isHost) {
+    if (m.from !== friend) {
+      if (here) return post({ t: 'full' }, m.from);
+      friend = m.from;
+    }
+  } else if (m.to && m.to !== token) return;   // meant for whoever has the seat
+  heard = Date.now();
+
+  if (m.t === 'full') { full = true; here = false; lobby('This room is full', 'Two people are already drawing here. Open your own room to play.'); }
+  else if (m.t === 'hi' && isHost) {
+    if (!here) { here = true; reset(); render(); }
+    if (!m.here || m.round !== S.round || m.d !== S.d || m.n !== count()) send({ t: 'state', S });
+  }
+  else if (m.t === 'state' && !isHost) {
+    const joining = !here;
+    here = true;
+    if (m.S.round === S.round && m.S.d === S.d) {   // same drawing: merge, and resend anything that got lost
+      for (const i in S.done) if (!m.S.done[i]) send({ t: 'done', round: S.round, i: +i, ...S.done[i] });
+      S.done = { ...m.S.done, ...S.done };
+    } else { S = m.S; reset(); }
+    if (joining) reset();
+    render();
+  }
+  else if (!here) return;
+  else if (m.t === 'pts') { (live[them] ||= []).push(...m.pts); drawLive(them); }
   else if (m.t === 'clear') { live[them] = null; drawLive(them); }
   else if (m.t === 'done' && m.round === S.round && S.d !== null && owner(m.i) === them) {
     S.done[m.i] = { pts: m.pts, score: m.score };
-    // Redrawing replaces the canvas contents; my unfinished line lives in `live`, so it survives.
-    render();
+    render();   // my unfinished line lives in `live`, so it survives the redraw
   }
-  else if (m.t === 'state' && !isHost) { S = m.S; reset(); render(); }
   else if (m.t === 'choose' && isHost) choose(m.d);
-  else if (m.t === 'full') { full = true; lobby('This room is full', 'Two people are already drawing here. Open your own room to play.'); }
-}
-function use(c) {
-  const old = conn;
-  conn = c; if (old && old !== c) old.close();
-  c.on('data', m => c === conn && onMessage(m));
-  c.on('close', () => { if (c !== conn) return; conn = null; reset(); if (!full) { waiting('Your friend dropped out'); dial(); } });
 }
 function lobby(title, text, share) {
   show('lobby'); $('lobbyTitle').textContent = title; $('lobbyText').textContent = text;
   $('share').hidden = !share; $('leave').hidden = isHost;
 }
-function waiting(title) {
-  if (isHost) lobby(title || 'Send this link to a friend', title ? 'Your drawing is saved. They can come back with the same link.' : 'The game starts as soon as they open it. Keep this tab open.', true);
-  else lobby(title || 'Joining the room', title ? 'Reconnecting. This starts again by itself.' : 'Connecting you to your friend.');
+function waiting(left) {
+  if (isHost) lobby(left ? 'Your friend stepped away' : 'Send this link to a friend', left ? 'Your drawing is saved. They can come back with the same link.' : 'The game starts as soon as they open it. Keep this tab open.', true);
+  else lobby(left ? 'Your friend stepped away' : 'Joining the room', left ? 'The game carries on when they come back to their tab.' : 'Connecting you to your friend.');
 }
-
-let peer, dialTimer, tries = 0, full = false;
-const token = store.token ||= Math.random().toString(36).slice(2);   // lets a refreshed guest take their seat back
+function tick() {
+  hello();
+  if (full) return;
+  if (here && Date.now() - heard > 8000) { here = false; reset(); waiting(true); }
+  if (here || Date.now() - started < 8000) return;
+  if (!client.connected) $('lobbyText').textContent = 'Can’t reach the game server. Check your connection, or try another Wi-Fi or mobile data.';
+  else if (!heard) isHost ? waiting() : lobby('Your friend is away', 'Ask them to open the room’s tab. You will join as soon as they do.');
+  else waiting(true);
+}
 function connect() {
-  peer = isHost ? new Peer('two-pens-' + room) : new Peer();
-  peer.on('open', () => { if (!conn) { if (isHost) { if ($('lobbyTitle').textContent === 'Opening the room') waiting(); } else dial(); } });
-  peer.on('connection', c => c.on('open', () => {
-    if (conn && conn.open && conn.metadata.token !== c.metadata.token) { c.send({ t: 'full' }); return setTimeout(() => c.close(), 1000); }
-    use(c); reset(); send({ t: 'state', S }); render();
-  }));
-  peer.on('error', e => { if (e.type === 'peer-unavailable') { retryDial(3000); if (!conn) lobby('Your friend is away', 'Ask them to open the room again. You will join as soon as they do.'); } });
-  peer.on('disconnected', () => setTimeout(revive, 3000));
-  peer.on('close', () => setTimeout(revive, 3000));
-}
-// The matchmaking socket drops when a phone sleeps or the tab is backgrounded. Pick it up again.
-function revive() {
-  if (peer.destroyed) { peer.removeAllListeners(); connect(); }
-  else if (peer.disconnected) peer.reconnect();
-}
-function retryDial(ms) { clearTimeout(dialTimer); dialTimer = setTimeout(dial, ms); }
-function dial() {
-  if (isHost || conn || full || !peer.open) return;
-  if (++tries === 3) $('lobbyText').textContent = 'Still trying. If your friend has the room open, one of your networks may be blocking the connection. Try mobile data or another Wi-Fi.';
-  const c = peer.connect('two-pens-' + room, { serialization: 'json', reliable: true, metadata: { token } });
-  c.on('open', () => { if (conn) return c.close(); clearTimeout(dialTimer); tries = 0; use(c); });
-  retryDial(12000);
+  client = mqtt.connect(RELAY, { keepalive: 5, reconnectPeriod: 1000 });
+  client.on('connect', () => { client.subscribe(inbox(me), hello); if (!here && !heard && !full) waiting(); });
+  client.on('message', (_, data) => onMessage(JSON.parse(data)));
+  setInterval(tick, 2000);
+  // Phones and tablets cut the connection while you are in another app; pick it up on return.
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) client.connected ? hello() : client.reconnect(); });
 }
 
 // ---------- Start ----------
@@ -342,14 +360,13 @@ $('copy').onclick = async () => {
   catch { $('url').select(); }
 };
 addEventListener('hashchange', () => location.reload());
-addEventListener('pagehide', () => peer && peer.destroy());
 addEventListener('pageshow', e => e.persisted && location.reload());
 
 if (!room) { sample($('hero'), DRAWINGS[0]); show('home'); }
 else {
   $('url').value = location.href;
   if (isHost) lobby('Opening the room', 'This takes a second or two.'); else waiting();
-  if (window.Peer) connect(); else lobby('The game could not load', 'Check your connection, then refresh this page.');
+  if (window.mqtt) connect(); else lobby('The game could not load', 'Check your connection, then refresh this page.');
 }
 </script>
 </body>
