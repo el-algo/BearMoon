@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Two Pens</title>
+<meta name="description" content="A drawing game for two. Trace your lines, your friend traces theirs.">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Gabarito:wght@500;800&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js" integrity="sha384-x0YgkOr/3UOZP2CRDxGW9e0Q+2Qjyr3uJrm4xU32Y7ZCNAo7Cc7bjhrZMi/dwczu" crossorigin="anonymous"></script>
+<style>
+/* Two-ink print: each player is one ink; where they cross, they overprint. */
+:root { --blue:#1f45d8; --pink:#e62e58; --over:#241a5e; --table:#d5def0; --sheet:#fff; --yellow:#ffd84a; }
+* { box-sizing:border-box; }
+[hidden] { display:none !important; }
+body { margin:0; min-height:100dvh; background:var(--table); color:var(--over); font:500 18px/1.4 Gabarito,system-ui,sans-serif; overscroll-behavior:none; }
+main { width:min(100% - 24px, 960px); margin:auto; padding:20px 0 28px; }
+h1,h2 { font-weight:800; line-height:1; letter-spacing:-.02em; margin:0; text-wrap:balance; }
+h1 { font-size:clamp(52px,10vw,104px); }
+h2 { font-size:clamp(32px,6vw,48px); }
+p { margin:0; max-width:34em; }
+button { font:inherit; font-weight:800; color:#fff; background:var(--over); border:0; border-radius:8px; padding:13px 22px; cursor:pointer; touch-action:manipulation; }
+button:hover { background:var(--blue); }
+button.quiet { background:none; color:var(--over); padding:8px 4px; text-decoration:underline; text-underline-offset:4px; }
+:focus-visible { outline:3px solid var(--pink); outline-offset:3px; }
+.sheet { background:var(--sheet); display:block; width:100%; aspect-ratio:1; }
+svg path { fill:none; stroke-width:7; stroke-linecap:round; stroke-linejoin:round; mix-blend-mode:multiply; }
+svg path.fill { stroke:none; }
+.p0 { stroke:var(--blue); } .p1 { stroke:var(--pink); }
+.c0 { color:var(--blue); } .c1 { color:#c71a45; }
+
+#home, #lobby { min-height:calc(100dvh - 48px); display:grid; align-content:center; gap:28px; }
+#home > div, #lobby { justify-items:start; }
+#home > div { display:grid; gap:22px; }
+#home .sheet { max-width:440px; }
+@media (min-width:760px) { #home { grid-template-columns:1fr 1fr; align-items:center; gap:48px; } }
+#home path:not(.fill) { stroke-dasharray:1 2; animation:draw .7s ease-out both; animation-delay:calc(var(--i) * .3s); }
+#home path.fill, #play.over path.fill { animation:tint .8s both; }
+#home path.fill { animation-delay:3.4s; }
+@keyframes draw { from { stroke-dashoffset:1; opacity:0; } 1% { opacity:1; } to { stroke-dashoffset:0; } }
+@keyframes tint { from { opacity:0; } }
+
+#lobby { max-width:560px; margin:auto; gap:18px; }
+.link { display:flex; gap:8px; width:100%; }
+.link input { flex:1; min-width:0; font:inherit; color:inherit; background:#fff; border:2px solid var(--over); border-radius:8px; padding:10px 12px; }
+
+#pick { display:grid; gap:20px; }
+#cards { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:14px; }
+#cards button { background:#fff; color:inherit; border-radius:0; padding:8px 8px 12px; }
+#cards button:hover { outline:4px solid var(--over); }
+
+#play { width:min(100%, 100dvh - 170px); min-width:280px; margin:auto; }
+.who { display:flex; justify-content:space-between; font-weight:800; padding-bottom:8px; }
+#canvas { touch-action:none; cursor:crosshair; user-select:none; -webkit-user-select:none; }
+#canvas text { font:800 24px Gabarito,system-ui,sans-serif; stroke:#fff; stroke-width:6; paint-order:stroke; text-anchor:middle; animation:pop 1.1s both; pointer-events:none; }
+@keyframes pop { 0% { opacity:0; } 15%,70% { opacity:1; } to { opacity:0; } }
+.guide { stroke-dasharray:1 12; stroke-width:5; }
+.guide.theirs { opacity:.35; }
+.foot { display:flex; justify-content:space-between; align-items:center; gap:16px; padding-top:10px; min-height:62px; }
+.foot button { flex:none; }
+#msg { font-size:20px; }
+.over #msg { font-size:28px; font-weight:800; line-height:1.1; }
+@media (prefers-reduced-motion:reduce) { * { animation-duration:.01s !important; animation-delay:0s !important; } #canvas text { animation:none; } }
+</style>
+</head>
+<body>
+<main>
+  <section id="home" hidden>
+    <div>
+      <h1>Two pens, one drawing</h1>
+      <p>Open a room and send the link to a friend. You trace the blue lines, they trace the pink ones, and you share the score.</p>
+      <button id="create">Open a room</button>
+    </div>
+    <svg class="sheet" id="hero" viewBox="0 0 400 400" role="img" aria-label="A cat drawn half in blue and half in pink"></svg>
+  </section>
+
+  <section id="lobby" hidden>
+    <h2 id="lobbyTitle"></h2>
+    <p id="lobbyText" role="status"></p>
+    <div class="link" id="share"><input id="url" readonly aria-label="Room link"><button id="copy">Copy link</button></div>
+    <button class="quiet" id="leave">Open a new room</button>
+  </section>
+
+  <section id="pick" hidden>
+    <h2>Pick a drawing</h2>
+    <div id="cards"></div>
+  </section>
+
+  <section id="play" hidden>
+    <div class="who"><span id="mine"></span><span id="theirs"></span></div>
+    <svg class="sheet" id="canvas" viewBox="0 0 400 400" role="img" aria-label="Shared drawing"></svg>
+    <div class="foot"><p id="msg" role="status"></p><button id="menu"></button></div>
+  </section>
+</main>
+
+<script>
+// ---------- Drawings: 400x400 paths. Strokes alternate between the two players. ----------
+const Y = '#ffd84a', B = '#c3d2ff', P = '#ffc9d4';
+const DRAWINGS = [
+  { name: 'Cat', fills: [[Y, 'M200 120C170 112 150 118 140 124L112 72C96 110 88 150 90 195C92 262 140 305 200 305C260 305 308 262 310 195C312 150 304 110 288 72L260 124C250 118 230 112 200 120Z']], strokes: [
+    'M200 120C170 112 150 118 140 124L112 72C96 110 88 150 90 195C92 262 140 305 200 305',
+    'M200 120C230 112 250 118 260 124L288 72C304 110 312 150 310 195C308 262 260 305 200 305',
+    'M138 200C146 184 166 184 174 200', 'M226 200C234 184 254 184 262 200',
+    'M188 228L212 228L200 242Z', 'M168 250C174 268 196 266 200 244C204 266 226 268 232 250',
+    'M128 236L62 224', 'M272 236L338 224', 'M128 254L66 264', 'M272 254L334 264'] },
+  { name: 'Cactus', fills: [[B, 'M160 270V130C160 70 240 70 240 130V270ZM160 225C110 225 96 205 96 160C96 138 126 138 126 160C126 188 132 194 160 194ZM240 205C290 205 304 185 304 140C304 118 274 118 274 140C274 168 268 174 240 174Z'], [Y, 'M128 270H272V300H258L244 360H156L142 300H128Z'], [P, 'M200 84C172 76 176 48 200 58C224 48 228 76 200 84Z']], strokes: [
+    'M160 270L160 130C160 70 240 70 240 130L240 270',
+    'M128 270L272 270L272 300L128 300Z',
+    'M160 225C110 225 96 205 96 160C96 138 126 138 126 160C126 188 132 194 160 194',
+    'M240 205C290 205 304 185 304 140C304 118 274 118 274 140C274 168 268 174 240 174',
+    'M142 300L156 360L244 360L258 300', 'M200 84C172 76 176 48 200 58C224 48 228 76 200 84Z',
+    'M182 130L182 160', 'M218 150L218 180', 'M182 200L182 230', 'M218 215L218 245'] },
+  { name: 'Mug', fills: [[P, 'M100 160L112 300C114 326 130 336 150 336H230C250 336 266 326 268 300L280 160C280 132 100 132 100 160Z'], [Y, 'M100 160C100 132 280 132 280 160C280 188 100 188 100 160Z']], strokes: [
+    'M100 160L112 300C114 326 130 336 150 336L230 336C250 336 266 326 268 300L280 160',
+    'M100 160C100 132 280 132 280 160C280 188 100 188 100 160Z',
+    'M276 196C340 180 350 280 270 278', 'M274 218C312 210 314 256 272 256',
+    'M155 118C135 98 175 82 155 58', 'M190 112C170 92 210 76 190 46',
+    'M225 118C205 98 245 82 225 58', 'M165 262C175 284 205 284 215 262',
+    'M148 234C150 222 164 222 166 234', 'M214 234C216 222 230 222 232 234'] },
+  { name: 'Sailboat', fills: [[P, 'M80 270H320C310 315 285 335 250 335H150C115 335 90 315 80 270Z'], [Y, 'M212 80C280 120 305 190 308 245H212ZM108 88C108 128 48 128 48 88C48 48 108 48 108 88Z'], [B, 'M188 105C150 145 120 200 110 245H188Z']], strokes: [
+    'M80 270L320 270C310 315 285 335 250 335L150 335C115 335 90 315 80 270Z',
+    'M212 80C280 120 305 190 308 245L212 245Z',
+    'M200 270L200 36', 'M188 105C150 145 120 200 110 245L188 245Z',
+    'M108 88C108 128 48 128 48 88C48 48 108 48 108 88Z', 'M200 36L242 48L200 62',
+    'M40 362C60 342 80 342 100 362C120 382 140 382 160 362', 'M220 362C240 342 260 342 280 362C300 382 320 382 340 362'] },
+  { name: 'Snail', fills: [[B, 'M300 290C340 296 360 304 372 318H110C70 318 56 290 62 250L66 200C68 166 112 166 114 198L124 236Z'], [Y, 'M300 290C324 262 332 222 322 180C304 110 216 92 164 136C116 180 124 268 186 286C220 300 270 300 300 290Z']], strokes: [
+    'M215 205C215 190 240 190 240 212C240 242 190 244 186 206C182 160 254 144 276 196C298 256 236 300 186 286C124 268 116 180 164 136C216 92 304 110 322 180C332 222 324 262 300 290',
+    'M300 290C340 296 360 304 372 318L110 318C70 318 56 290 62 250L66 200C68 166 112 166 114 198L124 236',
+    'M76 180C70 155 62 145 52 134', 'M98 176C100 150 108 140 118 130',
+    'M78 204C80 194 90 194 92 204', 'M72 224C78 238 92 238 98 224',
+    'M28 340L196 340', 'M204 340L372 340'] },
+];
+
+// ---------- State. The host's copy is the truth; it is sent whole whenever a friend joins. ----------
+let S = { round: 0, d: null, done: {} };   // done[i] = { pts, score }
+let conn = null, live = [null, null];      // live[p] = points of the line player p is drawing now
+let note = '';
+const $ = id => document.getElementById(id);
+const store = sessionStorage;
+const room = location.hash.slice(1);
+const isHost = !!room && store.host === room;
+if (isHost && store.game) S = JSON.parse(store.game);   // survive a host refresh
+const me = isHost ? 0 : 1;
+const drawing = () => DRAWINGS[S.d];
+const owner = i => (i + S.round) % 2;      // sides swap every round
+const nextFor = p => drawing().strokes.findIndex((_, i) => owner(i) === p && !S.done[i]);
+const finished = () => S.d !== null && drawing().strokes.every((_, i) => S.done[i]);
+const send = m => conn && conn.open && conn.send(m);
+
+// ---------- Rendering ----------
+function el(tag, attrs, parent) {
+  const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const k in attrs) n.setAttribute(k, attrs[k]);
+  return parent.appendChild(n);
+}
+function smooth(pts) {
+  let d = `M${pts[0]}`;
+  for (let i = 1; i < pts.length - 1; i++)
+    d += `Q${pts[i]} ${(pts[i][0] + pts[i + 1][0]) / 2},${(pts[i][1] + pts[i + 1][1]) / 2}`;
+  return d + `L${pts[pts.length - 1]}`;
+}
+// Tints sit slightly off the lines, like a print out of register.
+const tint = (svg, dr) => dr.fills.forEach(([c, d]) => el('path', { class: 'fill', d, style: `fill:${c}`, transform: 'translate(6 5)' }, svg));
+function sample(svg, dr) {
+  tint(svg, dr);
+  dr.strokes.forEach((d, i) => el('path', { d, class: 'p' + i % 2, pathLength: 1, style: `--i:${i}` }, svg));
+}
+function show(id) { for (const s of document.querySelectorAll('section')) s.hidden = s.id !== id; }
+
+function render() {
+  if (isHost) store.game = JSON.stringify(S);
+  if (S.d === null) return show('pick');
+  show('play');
+  const svg = $('canvas'), dr = drawing(), over = finished();
+  $('play').classList.toggle('over', over);
+  svg.replaceChildren();
+  if (over) tint(svg, dr);
+  dr.strokes.forEach((_, i) => S.done[i] && el('path', { d: smooth(S.done[i].pts), class: 'p' + owner(i) }, svg));
+  for (const p of [1 - me, me]) {
+    const i = nextFor(p);
+    if (i < 0) continue;
+    const g = el('path', { d: dr.strokes[i], class: `guide p${p}` + (p === me ? '' : ' theirs') }, svg);
+    if (p === me) { const a = g.getPointAtLength(0); el('circle', { cx: a.x, cy: a.y, r: 9, fill: `var(--${me ? 'pink' : 'blue'})` }, svg); }
+  }
+  for (const p of [0, 1]) { el('path', { id: 'live' + p, class: 'p' + p }, svg); drawLive(p); }
+
+  const avg = p => {
+    const s = Object.keys(S.done).filter(i => p === undefined || owner(+i) === p).map(i => S.done[i].score);
+    return Math.round(s.reduce((a, b) => a + b, 0) / s.length);
+  };
+  const label = p => {
+    if (over) return `${avg(p)}%`;
+    const all = dr.strokes.map((_, i) => i).filter(i => owner(i) === p);
+    return `${all.filter(i => S.done[i]).length} of ${all.length}`;
+  };
+  $('mine').className = 'c' + me; $('theirs').className = 'c' + (1 - me);
+  $('mine').textContent = `You ${label(me)}`; $('theirs').textContent = `Friend ${label(1 - me)}`;
+  $('msg').textContent = over ? `${avg()}% together`
+    : nextFor(me) < 0 ? 'Your lines are done. Your friend is finishing theirs.'
+    : note || `Trace the ${me ? 'pink' : 'blue'} dots.`;
+  $('menu').textContent = over ? 'Draw another' : 'Change drawing';
+  $('menu').className = over ? '' : 'quiet';
+}
+function drawLive(p) { const n = $('live' + p); if (n) n.setAttribute('d', live[p] && live[p].length ? smooth(live[p]) : ''); }
+
+// ---------- Scoring: average gap between your line and the guide, checked both ways ----------
+function score(pts, d) {
+  const path = el('path', { d }, $('canvas')), len = path.getTotalLength(), guide = [], line = [];
+  for (let l = 0; l <= len; l += 3) { const q = path.getPointAtLength(l); guide.push([q.x, q.y]); }
+  path.remove();
+  for (let i = 1; i < pts.length; i++) {   // even spacing, so slow drawing isn't over-counted
+    const [a, b] = [pts[i - 1], pts[i]], n = Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 3);
+    for (let k = 0; k < n; k++) line.push([a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n]);
+  }
+  if (!line.length) return 0;
+  const gap = (from, to) => from.reduce((s, a) => s + Math.min(...to.map(b => Math.hypot(a[0] - b[0], a[1] - b[1]))), 0) / from.length;
+  const err = Math.max(gap(guide, line), gap(line, guide));
+  const slack = Math.min(15, Math.max(8, len * .12));
+  return Math.round(100 * Math.min(1, Math.max(0, 1 - (err - 1.5) / slack)));
+}
+
+// ---------- Drawing ----------
+const canvas = $('canvas');
+let pointer = null, sent = 0, lastSend = 0;
+function point(e) {
+  const q = new DOMPoint(e.clientX, e.clientY).matrixTransform(canvas.getScreenCTM().inverse());
+  return [Math.round(q.x * 10) / 10, Math.round(q.y * 10) / 10];
+}
+function flush() {
+  if (live[me] && sent < live[me].length) send({ t: 'pts', pts: live[me].slice(sent) });
+  sent = live[me] ? live[me].length : 0; lastSend = performance.now();
+}
+function cancelLine() { pointer = null; live[me] = null; sent = 0; drawLive(me); send({ t: 'clear' }); }
+canvas.addEventListener('pointerdown', e => {
+  if (pointer !== null || e.button || S.d === null || nextFor(me) < 0) return;
+  pointer = e.pointerId; canvas.setPointerCapture(pointer);
+  live[me] = [point(e)]; sent = 0; drawLive(me);
+});
+canvas.addEventListener('pointermove', e => {
+  if (e.pointerId !== pointer) return;
+  const batch = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+  live[me].push(...(batch.length ? batch : [e]).map(point));
+  drawLive(me);
+  if (performance.now() - lastSend > 40) flush();
+});
+canvas.addEventListener('pointercancel', e => e.pointerId === pointer && cancelLine());
+canvas.addEventListener('pointerup', e => {
+  if (e.pointerId !== pointer) return;
+  const pts = live[me], i = nextFor(me), s = score(pts, drawing().strokes[i]);
+  cancelLine();
+  if (s < 40) note = 'Too far off the dots. Try that line again.';
+  else {
+    note = '';
+    S.done[i] = { pts, score: s };
+    send({ t: 'done', round: S.round, i, pts, score: s });
+  }
+  render();
+  const [x, y] = pts[pts.length - 1];
+  el('text', { x: Math.min(360, Math.max(40, x)), y: Math.max(30, y - 16), fill: 'var(--over)' }, canvas).textContent = s < 40 ? 'Again' : s + '%';
+});
+
+// ---------- Choosing drawings (host decides, guest asks) ----------
+function choose(d) {
+  if (!isHost) return send({ t: 'choose', d });
+  if (d !== null && S.d !== null) return;   // both tapped at once: first one wins
+  S = { round: d === null ? S.round : S.round + 1, d, done: {} };
+  reset(); send({ t: 'state', S }); render();
+}
+function reset() { pointer = null; live = [null, null]; sent = 0; note = ''; }
+$('menu').onclick = () => choose(null);
+DRAWINGS.forEach((dr, d) => {
+  const b = document.createElement('button');
+  sample(el('svg', { viewBox: '0 0 400 400', 'aria-hidden': true }, b), dr);
+  b.append(dr.name); b.onclick = () => choose(d);
+  $('cards').append(b);
+});
+
+// ---------- Connection ----------
+function onMessage(m) {
+  const them = 1 - me;
+  if (m.t === 'pts') { (live[them] ||= []).push(...m.pts); drawLive(them); }
+  else if (m.t === 'clear') { live[them] = null; drawLive(them); }
+  else if (m.t === 'done' && m.round === S.round && S.d !== null && owner(m.i) === them) {
+    S.done[m.i] = { pts: m.pts, score: m.score };
+    // Redrawing replaces the canvas contents; my unfinished line lives in `live`, so it survives.
+    render();
+  }
+  else if (m.t === 'state' && !isHost) { S = m.S; reset(); render(); }
+  else if (m.t === 'choose' && isHost) choose(m.d);
+  else if (m.t === 'full') { full = true; lobby('This room is full', 'Two people are already drawing here. Open your own room to play.'); }
+}
+function use(c) {
+  const old = conn;
+  conn = c; if (old && old !== c) old.close();
+  c.on('data', m => c === conn && onMessage(m));
+  c.on('close', () => { if (c !== conn) return; conn = null; reset(); if (!full) { waiting('Your friend dropped out'); dial(); } });
+}
+function lobby(title, text, share) {
+  show('lobby'); $('lobbyTitle').textContent = title; $('lobbyText').textContent = text;
+  $('share').hidden = !share; $('leave').hidden = isHost;
+}
+function waiting(title) {
+  if (isHost) lobby(title || 'Send this link to a friend', title ? 'Your drawing is saved. They can come back with the same link.' : 'The game starts as soon as they open it. Keep this tab open.', true);
+  else lobby(title || 'Joining the room', title ? 'Reconnecting. This starts again by itself.' : 'Connecting you to your friend.');
+}
+
+let peer, dialTimer, tries = 0, full = false;
+const token = store.token ||= Math.random().toString(36).slice(2);   // lets a refreshed guest take their seat back
+function connect() {
+  peer = isHost ? new Peer('two-pens-' + room) : new Peer();
+  peer.on('open', () => { if (!conn) { if (isHost) { if ($('lobbyTitle').textContent === 'Opening the room') waiting(); } else dial(); } });
+  peer.on('connection', c => c.on('open', () => {
+    if (conn && conn.open && conn.metadata.token !== c.metadata.token) { c.send({ t: 'full' }); return setTimeout(() => c.close(), 1000); }
+    use(c); reset(); send({ t: 'state', S }); render();
+  }));
+  peer.on('error', e => { if (e.type === 'peer-unavailable') { retryDial(3000); if (!conn) lobby('Your friend is away', 'Ask them to open the room again. You will join as soon as they do.'); } });
+  peer.on('disconnected', () => setTimeout(revive, 3000));
+  peer.on('close', () => setTimeout(revive, 3000));
+}
+// The matchmaking socket drops when a phone sleeps or the tab is backgrounded. Pick it up again.
+function revive() {
+  if (peer.destroyed) { peer.removeAllListeners(); connect(); }
+  else if (peer.disconnected) peer.reconnect();
+}
+function retryDial(ms) { clearTimeout(dialTimer); dialTimer = setTimeout(dial, ms); }
+function dial() {
+  if (isHost || conn || full || !peer.open) return;
+  if (++tries === 3) $('lobbyText').textContent = 'Still trying. If your friend has the room open, one of your networks may be blocking the connection. Try mobile data or another Wi-Fi.';
+  const c = peer.connect('two-pens-' + room, { serialization: 'json', reliable: true, metadata: { token } });
+  c.on('open', () => { if (conn) return c.close(); clearTimeout(dialTimer); tries = 0; use(c); });
+  retryDial(12000);
+}
+
+// ---------- Start ----------
+function openRoom() {
+  const id = [...crypto.getRandomValues(new Uint8Array(8))].map(b => b.toString(36).padStart(2, '0')).join('');
+  store.host = id; delete store.game; location.hash = id;   // hashchange reloads into the room
+}
+$('create').onclick = $('leave').onclick = openRoom;
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText(location.href); $('copy').textContent = 'Copied'; setTimeout(() => $('copy').textContent = 'Copy link', 2000); }
+  catch { $('url').select(); }
+};
+addEventListener('hashchange', () => location.reload());
+addEventListener('pagehide', () => peer && peer.destroy());
+addEventListener('pageshow', e => e.persisted && location.reload());
+
+if (!room) { sample($('hero'), DRAWINGS[0]); show('home'); }
+else {
+  $('url').value = location.href;
+  if (isHost) lobby('Opening the room', 'This takes a second or two.'); else waiting();
+  if (window.Peer) connect(); else lobby('The game could not load', 'Check your connection, then refresh this page.');
+}
+</script>
+</body>
+</html>
